@@ -4,17 +4,6 @@
 #include <string.h>
 
 #include "engine.h"
-#include "atlas.inl"
-
-static int mu_text_width(mu_Font font, const char* text, int len) {
-    int res = 0;
-    for (const char* p = text; *p && len--; p++) {
-        res += atlas[ATLAS_FONT + (unsigned char)*p].w;
-    }
-    return res;
-}
-
-static int mu_text_height(mu_Font font) { return 18; }
 
 static int mu_button_map(int glfw_button) {
     switch (glfw_button) {
@@ -25,210 +14,500 @@ static int mu_button_map(int glfw_button) {
     }
 }
 
+static bool ui_wants_mouse(const engine_t* engine) {
+    if (!engine->show_ui || !engine->mu_ctx) return false;
+    return engine->mu_ctx->hover_root != NULL ||
+           engine->mu_ctx->next_hover_root != NULL ||
+           engine->mu_ctx->focus != 0;
+}
+
+static void apply_camera_preset_for_scene(engine_t* engine, scene_preset_t preset, bool instant) {
+    switch (preset) {
+    case SCENE_SPHERE_DRAPE:
+        camera_set_orbit(engine->camera, (vector3_t){ 0.0f, 0.36f, 0.0f }, 0.92f, 0.44f, 2.35f, instant);
+        break;
+    case SCENE_HANGING_CURTAIN:
+        camera_set_orbit(engine->camera, (vector3_t){ 0.0f, 0.68f, 0.0f }, 1.25f, 0.16f, 2.45f, instant);
+        break;
+    case SCENE_HAMMOCK:
+        camera_set_orbit(engine->camera, (vector3_t){ 0.0f, 0.56f, 0.0f }, 0.82f, 0.48f, 2.45f, instant);
+        break;
+    default:
+        break;
+    }
+}
+
+static void release_grab(engine_t* engine) {
+    if (engine->grabbed_id >= 0 && engine->grabbed_id < engine->cloth.num_particles) {
+        engine->cloth.particles[engine->grabbed_id].is_grabbed = false;
+    } else if (engine->grabbed_id == -2) {
+        engine->cloth.sphere.is_grabbed = false;
+    }
+    engine->grabbed_id = -1;
+}
+
+static void switch_scene_preset(engine_t* engine, scene_preset_t preset) {
+    release_grab(engine);
+    cloth_sim_rebuild(&engine->cloth, engine->target_resolution, preset, true);
+    apply_camera_preset_for_scene(engine, preset, false);
+}
+
+static void update_hover_and_grab_target(engine_t* engine) {
+    if (engine->win_width <= 0 || engine->win_height <= 0) return;
+
+    vector3_t ray_origin, ray_dir;
+    camera_screen_to_ray(
+        engine->camera,
+        (float)engine->mouse_x, (float)engine->mouse_y,
+        (float)engine->win_width, (float)engine->win_height,
+        &ray_origin, &ray_dir
+    );
+
+    if (engine->grabbed_id != -1) {
+        float denom = vector3_dot(ray_dir, engine->camera->forward);
+        if (fabsf(denom) > 0.0001f) {
+            float t = vector3_dot(vector3_sub(engine->grab_plane_pt, ray_origin), engine->camera->forward) / denom;
+            if (t > 0.05f) {
+                vector3_t hit = vector3_add(ray_origin, vector3_mul(ray_dir, t));
+                vector3_t target = vector3_add(hit, engine->grab_offset);
+
+                float min_y = engine->cloth.ground_y +
+                    (engine->grabbed_id == -2 ? engine->cloth.sphere.radius : 0.01f);
+                if (target.y < min_y) target.y = min_y;
+
+                engine->grab_target_pos = target;
+            }
+        }
+        engine->hovered_id = engine->grabbed_id;
+        return;
+    }
+
+    if (ui_wants_mouse(engine) || engine->is_orbiting || engine->is_panning) {
+        engine->hovered_id = -1;
+        return;
+    }
+
+    engine->hovered_id = cloth_sim_pick(&engine->cloth, ray_origin, ray_dir, 0.055f, NULL);
+}
+
+static void step_grabbed_object_smoothly(engine_t* engine) {
+    if (engine->grabbed_id >= 0 && engine->grabbed_id < engine->cloth.num_particles) {
+        particle_t* p = &engine->cloth.particles[engine->grabbed_id];
+        vector3_t delta = vector3_sub(engine->grab_target_pos, p->curr_position);
+        delta = vector3_clamp_len(delta, 0.14f);
+        p->curr_position = vector3_add(p->curr_position, delta);
+        p->prev_position = p->curr_position;
+    } else if (engine->grabbed_id == -2) {
+        particle_t* s = &engine->cloth.sphere;
+        vector3_t delta = vector3_sub(engine->grab_target_pos, s->curr_position);
+        delta = vector3_clamp_len(delta, s->radius * 0.45f);
+        s->curr_position = vector3_add(s->curr_position, delta);
+        s->prev_position = s->curr_position;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// GLFW Callbacks
+// -----------------------------------------------------------------------------
+static void glfw_window_size_callback(GLFWwindow* window, int width, int height) {
+    engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
+    if (!engine || width <= 0 || height <= 0) return;
+    engine->win_width  = width;
+    engine->win_height = height;
+    ui_renderer_resize(engine->ui_renderer, engine->win_width, engine->win_height, engine->fb_width, engine->fb_height);
+}
+
+static void glfw_framebuffer_size_callback(GLFWwindow* window, int fb_width, int fb_height) {
+    engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
+    if (!engine || fb_width <= 0 || fb_height <= 0) return;
+    engine->fb_width  = fb_width;
+    engine->fb_height = fb_height;
+    camera_set_aspect(engine->camera, (float)fb_width / (float)fb_height);
+    ui_renderer_resize(engine->ui_renderer, engine->win_width, engine->win_height, engine->fb_width, engine->fb_height);
+}
+
 static void glfw_cursor_pos_callback(GLFWwindow* window, double x, double y) {
     engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
-    mu_input_mousemove(engine->mu_ctx, (int)x, (int)y);
+    if (!engine) return;
+
+    engine->prev_mouse_x = engine->mouse_x;
+    engine->prev_mouse_y = engine->mouse_y;
+    engine->mouse_x      = x;
+    engine->mouse_y      = y;
+
+    if (engine->show_ui) {
+        mu_input_mousemove(engine->mu_ctx, (int)x, (int)y);
+    }
+
+    float dx = (float)(x - engine->prev_mouse_x);
+    float dy = (float)(y - engine->prev_mouse_y);
+
+    if (engine->is_orbiting) {
+        camera_orbit(engine->camera, dx, dy);
+    } else if (engine->is_panning) {
+        camera_pan(engine->camera, dx, dy);
+    }
+
+    update_hover_and_grab_target(engine);
 }
 
 static void glfw_mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
     engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
+    if (!engine) return;
+
     double x, y;
     glfwGetCursorPos(window, &x, &y);
-    int mu_button = mu_button_map(button);
-    if (!mu_button) return;
-    if (action == GLFW_PRESS)   mu_input_mousedown(engine->mu_ctx, (int)x, (int)y, mu_button);
-    if (action == GLFW_RELEASE) mu_input_mouseup(engine->mu_ctx, (int)x, (int)y, mu_button);
+    engine->mouse_x = x;
+    engine->mouse_y = y;
+
+    int mu_btn = mu_button_map(button);
+    if (engine->show_ui && mu_btn) {
+        if (action == GLFW_PRESS)   mu_input_mousedown(engine->mu_ctx, (int)x, (int)y, mu_btn);
+        if (action == GLFW_RELEASE) mu_input_mouseup(engine->mu_ctx, (int)x, (int)y, mu_btn);
+    }
+
+    if (action == GLFW_RELEASE) {
+        if (button == GLFW_MOUSE_BUTTON_LEFT) {
+            release_grab(engine);
+            engine->is_orbiting = false;
+            engine->is_panning  = false;
+        } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+            engine->is_orbiting = false;
+            engine->is_panning  = false;
+        } else if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
+            engine->is_panning  = false;
+        }
+        return;
+    }
+
+    if (action != GLFW_PRESS || ui_wants_mouse(engine)) {
+        return;
+    }
+
+    bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+    bool ctrl  = (mods & GLFW_MOD_CONTROL) != 0;
+    bool alt   = (mods & GLFW_MOD_ALT) != 0;
+
+    if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+        if (shift) engine->is_panning = true;
+        else       engine->is_orbiting = true;
+        return;
+    }
+
+    if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
+        engine->is_panning = true;
+        return;
+    }
+
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        if (alt) {
+            engine->is_orbiting = true;
+            return;
+        }
+
+        vector3_t ray_origin, ray_dir;
+        camera_screen_to_ray(
+            engine->camera,
+            (float)x, (float)y,
+            (float)engine->win_width, (float)engine->win_height,
+            &ray_origin, &ray_dir
+        );
+
+        float hit_dist = 0.0f;
+        int hit_id = cloth_sim_pick(&engine->cloth, ray_origin, ray_dir, 0.055f, &hit_dist);
+
+        // Pin / Unpin mode (Ctrl+Click or Pin tool)
+        if (ctrl || engine->active_tool == TOOL_PIN) {
+            if (hit_id >= 0 && hit_id < engine->cloth.num_particles) {
+                particle_t* p = &engine->cloth.particles[hit_id];
+                p->is_fixed = !p->is_fixed;
+                p->prev_position = p->curr_position;
+            }
+            return;
+        }
+
+        // Grab & Drag mode
+        if (hit_id != -1) {
+            vector3_t obj_pos = (hit_id == -2)
+                ? engine->cloth.sphere.curr_position
+                : engine->cloth.particles[hit_id].curr_position;
+
+            engine->grabbed_id      = hit_id;
+            engine->grab_plane_pt   = obj_pos;
+            engine->grab_target_pos = obj_pos;
+
+            float denom = vector3_dot(ray_dir, engine->camera->forward);
+            if (fabsf(denom) > 0.0001f) {
+                float t = vector3_dot(vector3_sub(obj_pos, ray_origin), engine->camera->forward) / denom;
+                vector3_t plane_hit = vector3_add(ray_origin, vector3_mul(ray_dir, t));
+                engine->grab_offset = vector3_sub(obj_pos, plane_hit);
+            } else {
+                engine->grab_offset = (vector3_t){ 0.0f, 0.0f, 0.0f };
+            }
+
+            if (hit_id == -2) {
+                engine->cloth.sphere.is_grabbed = true;
+            } else {
+                engine->cloth.particles[hit_id].is_grabbed = true;
+            }
+        } else {
+            engine->is_orbiting = true;
+        }
+    }
 }
 
 static void glfw_scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
+    (void)xoffset;
     engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
-    mu_input_scroll(engine->mu_ctx, 0, (int)(-yoffset * 30));
-}
+    if (!engine) return;
 
-
-static void spawn_objects(engine_t* engine) {
-    float spacing = 0.07f;
-    float start_x = -(GRID_WIDTH * spacing) * 0.5f;
-    float start_z = -(GRID_HEIGHT * spacing) * 0.5f;
-    float start_y = 0.55f;
-
-    // Initialize cloth particles
-    for (int z = 0; z < GRID_HEIGHT; ++z) {
-        for (int x = 0; x < GRID_WIDTH; ++x) {
-            int idx = z * GRID_WIDTH + x;
-            particle_create(&engine->particles[idx]);
-
-            engine->particles[idx].curr_position = (vector3_t){
-                start_x + x * spacing, start_y, start_z + z * spacing
-            };
-            engine->particles[idx].prev_position = engine->particles[idx].curr_position;
-            engine->particles[idx].radius = 0.012f;
-            engine->particles[idx].is_fixed = false;
-        }
-    }
-
-    // Add a fixed sphere
-    int sphere_idx = GRID_WIDTH * GRID_HEIGHT;
-    particle_create(&engine->particles[sphere_idx]);
-    engine->particles[sphere_idx].curr_position = (vector3_t){ 0.0f, -0.3f, 0.0f };
-    engine->particles[sphere_idx].prev_position = engine->particles[sphere_idx].curr_position;
-    engine->particles[sphere_idx].radius = 0.22f;
-    engine->particles[sphere_idx].is_fixed = true;
-    engine->particles[sphere_idx].color_r = 0;
-    engine->particles[sphere_idx].color_g = 189;
-    engine->particles[sphere_idx].color_b = 255;
-
-    // Initialize cloth constraints
-    int constraint_count = 0;
-    for (int z = 0; z < GRID_HEIGHT; ++z) {
-        for (int x = 0; x < GRID_WIDTH; ++x) {
-            int idx = z * GRID_WIDTH + x;
-
-            if (x < GRID_WIDTH - 1) {
-                engine->constraints[constraint_count++] = cloth_constraint_add(
-                    &engine->particles[idx], &engine->particles[idx + 1]
-                );
-            }
-            if (z < GRID_HEIGHT - 1) {
-                engine->constraints[constraint_count++] = cloth_constraint_add(
-                    &engine->particles[idx], &engine->particles[idx + GRID_WIDTH]
-                );
-            }
-
-            // Shear constraints (diagonals)
-            if (x < GRID_WIDTH - 1 && z < GRID_HEIGHT - 1) {
-                engine->constraints[constraint_count++] = cloth_constraint_add(
-                    &engine->particles[idx], &engine->particles[idx + GRID_WIDTH + 1]
-                );
-                engine->constraints[constraint_count++] = cloth_constraint_add(
-                    &engine->particles[idx + 1], &engine->particles[idx + GRID_WIDTH]
-                );
-            }
-        }
+    if (ui_wants_mouse(engine)) {
+        mu_input_scroll(engine->mu_ctx, 0, (int)(-yoffset * 28.0));
+    } else {
+        camera_zoom(engine->camera, (float)yoffset);
     }
 }
 
-static vector3_t compute_particle_normal(engine_t* engine, int x, int z) {
-    int xm = x > 0 ? x - 1 : x;
-    int xp = x < GRID_WIDTH - 1 ? x + 1 : x;
-    int zm = z > 0 ? z - 1 : z;
-    int zp = z < GRID_HEIGHT - 1 ? z + 1 : z;
+static void glfw_key_callback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    (void)scancode;
+    (void)mods;
+    engine_t* engine = (engine_t*)glfwGetWindowUserPointer(window);
+    if (!engine || action != GLFW_PRESS) return;
 
-    vector3_t left = engine->particles[z * GRID_WIDTH + xm].curr_position;
-    vector3_t right = engine->particles[z * GRID_WIDTH + xp].curr_position;
-    vector3_t up = engine->particles[zm * GRID_WIDTH + x].curr_position;
-    vector3_t down = engine->particles[zp * GRID_WIDTH + x].curr_position;
-
-    vector3_t dx = vector3_sub(right, left);
-    vector3_t dz = vector3_sub(down, up);
-    vector3_t n = vector3_cross(dz, dx);
-
-    float len_sq = vector3_dot(n, n);
-    if (len_sq > 0.00001f) return vector3_mul(n, 1.0f / sqrtf(len_sq));
-    return (vector3_t) { 0.0f, 1.0f, 0.0f };
-}
-
-static void reset_cloth_position(engine_t* engine) {
-    float spacing = 0.07f;
-    float start_x = -(GRID_WIDTH * spacing) * 0.5f;
-    float start_z = -(GRID_HEIGHT * spacing) * 0.5f;
-    float start_y = 0.55f;
-
-    for (int z = 0; z < GRID_HEIGHT; ++z) {
-        for (int x = 0; x < GRID_WIDTH; ++x) {
-            int idx = z * GRID_WIDTH + x;
-            engine->particles[idx].curr_position = (vector3_t){
-                start_x + x * spacing, start_y, start_z + z * spacing
-            };
-            engine->particles[idx].prev_position = engine->particles[idx].curr_position;
+    switch (key) {
+    case GLFW_KEY_ESCAPE:
+        engine->is_running = false;
+        break;
+    case GLFW_KEY_SPACE:
+        engine->is_paused = !engine->is_paused;
+        break;
+    case GLFW_KEY_S:
+        engine->is_paused = true;
+        engine->step_once = true;
+        break;
+    case GLFW_KEY_R:
+        release_grab(engine);
+        cloth_sim_reset(&engine->cloth);
+        break;
+    case GLFW_KEY_C:
+        apply_camera_preset_for_scene(engine, engine->cloth.preset, false);
+        break;
+    case GLFW_KEY_1:
+        switch_scene_preset(engine, SCENE_SPHERE_DRAPE);
+        break;
+    case GLFW_KEY_2:
+        switch_scene_preset(engine, SCENE_HANGING_CURTAIN);
+        break;
+    case GLFW_KEY_3:
+        switch_scene_preset(engine, SCENE_HAMMOCK);
+        break;
+    case GLFW_KEY_V:
+        engine->render_mode = (render_mode_t)(((int)engine->render_mode + 1) % 3);
+        break;
+    case GLFW_KEY_M:
+        engine->renderer->heatmap_enabled = !engine->renderer->heatmap_enabled;
+        break;
+    case GLFW_KEY_P: {
+        int pid = (engine->grabbed_id >= 0) ? engine->grabbed_id : engine->hovered_id;
+        if (pid >= 0 && pid < engine->cloth.num_particles) {
+            particle_t* p = &engine->cloth.particles[pid];
+            p->is_fixed = !p->is_fixed;
+            p->prev_position = p->curr_position;
         }
+        break;
+    }
+    case GLFW_KEY_H:
+        engine->show_ui = !engine->show_ui;
+        break;
+    default:
+        break;
     }
 }
 
-static void build_debug_ui(engine_t* engine) {
+// -----------------------------------------------------------------------------
+// Studio UI Panels
+// -----------------------------------------------------------------------------
+static void build_studio_ui(engine_t* engine) {
+    if (!engine->show_ui) return;
     mu_Context* ctx = engine->mu_ctx;
 
-    if (mu_begin_window_ex(ctx, "Simulation Controls", mu_rect(20, 20, 220, 340), MU_OPT_NOCLOSE)) {
+    int panel_h = engine->win_height - 32;
+    if (panel_h > 620) panel_h = 620;
+    if (panel_h < 260) panel_h = 260;
 
-        // Performance panel
-        if (mu_header_ex(ctx, "Performance", MU_OPT_EXPANDED)) {
-            static double last_time = 0.0;
-            static double time_accumulator = 0.0;
-            static int frame_count = 0;
-            static char stats_buf[64] = "FPS: --";
+    if (mu_begin_window_ex(ctx, "Cloth Simulation Studio", mu_rect(16, 16, 292, panel_h), MU_OPT_NOCLOSE)) {
+        char buf[96];
 
-            double now = glfwGetTime();
-            if (last_time == 0.0) last_time = now;
+        // Telemetry summary
+        snprintf(buf, sizeof(buf), "FPS: %.0f  (%.2f ms)", engine->fps_display, engine->frame_ms_display);
+        mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
+        mu_label(ctx, buf);
 
-            double delta = now - last_time;
-            last_time = now;
+        snprintf(
+            buf, sizeof(buf), "Mesh: %dx%d (%d pts, %d links)",
+            engine->cloth.grid_w, engine->cloth.grid_h,
+            engine->cloth.num_particles, engine->cloth.num_constraints
+        );
+        mu_label(ctx, buf);
 
-            time_accumulator += delta;
-            frame_count++;
-
-            // Update FPS text
-            if (time_accumulator >= 1.0) {
-                float fps = (float)frame_count / (float)time_accumulator;
-                snprintf(stats_buf, sizeof(stats_buf), "FPS: %.1f", fps);
-
-                time_accumulator = 0.0;
-                frame_count = 0;
-            }
-
-            mu_layout_row(ctx, 1, (int[]) { -1 }, 0);
-            mu_label(ctx, stats_buf);
+        // Simulation transport buttons
+        mu_layout_row(ctx, 3, (int[]){ 100, 74, -1 }, 26);
+        if (ui_choice_button(ctx, engine->is_paused ? "Resume" : "Pause", engine->is_paused)) {
+            engine->is_paused = !engine->is_paused;
+        }
+        if (mu_button(ctx, "Step")) {
+            engine->is_paused = true;
+            engine->step_once = true;
+        }
+        if (mu_button(ctx, "Reset")) {
+            release_grab(engine);
+            cloth_sim_reset(&engine->cloth);
         }
 
-        // Display mode panel
-        if (mu_header_ex(ctx, "Display Mode", MU_OPT_EXPANDED)) {
-            mu_layout_row(ctx, 2, (int[]) { -110, -1 }, 24);
+        // Left-mouse interaction tool
+        if (mu_header_ex(ctx, "Left-Click Tool", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 2, (int[]){ 130, -1 }, 24);
+            if (ui_choice_button(ctx, "Grab", engine->active_tool == TOOL_GRAB)) engine->active_tool = TOOL_GRAB;
+            if (ui_choice_button(ctx, "Pin",  engine->active_tool == TOOL_PIN))  engine->active_tool = TOOL_PIN;
+        }
 
-            if (mu_button_ex(ctx, "Cloth", 0, MU_OPT_ALIGNCENTER)) engine->render_mode = RENDER_MODE_CLOTH;
-            if (mu_button_ex(ctx, "Grid", 0, MU_OPT_ALIGNCENTER)) engine->render_mode = RENDER_MODE_GRID;
-
-            mu_layout_row(ctx, 1, (int[]) { -1 }, 0);
-            if (engine->render_mode == RENDER_MODE_CLOTH) {
-                mu_label(ctx, "Active: Quad Mesh");
+        // Scene presets
+        if (mu_header_ex(ctx, "Scene Presets", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 3, (int[]){ 90, 82, -1 }, 25);
+            if (ui_choice_button(ctx, "Sphere",  engine->cloth.preset == SCENE_SPHERE_DRAPE)) {
+                switch_scene_preset(engine, SCENE_SPHERE_DRAPE);
             }
-            else {
-                mu_label(ctx, "Active: Particles & Constraints");
+            if (ui_choice_button(ctx, "Curtain", engine->cloth.preset == SCENE_HANGING_CURTAIN)) {
+                switch_scene_preset(engine, SCENE_HANGING_CURTAIN);
+            }
+            if (ui_choice_button(ctx, "Hammock", engine->cloth.preset == SCENE_HAMMOCK)) {
+                switch_scene_preset(engine, SCENE_HAMMOCK);
             }
         }
 
-        // Obstacle panel
-        if (mu_header_ex(ctx, "Sphere Properties", MU_OPT_EXPANDED)) {
-            particle_t* sphere = &engine->particles[GRID_WIDTH * GRID_HEIGHT];
+        // Cloth mesh & solver settings
+        if (mu_header_ex(ctx, "Cloth & Solver", MU_OPT_EXPANDED)) {
+            float res_f = (float)engine->target_resolution;
+            mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 20);
+            mu_label(ctx, "Resolution:");
+            if (mu_slider_ex(ctx, &res_f, (float)CLOTH_MIN_RES, (float)CLOTH_MAX_RES, 2.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE) {
+                int new_res = ((int)(res_f + 0.5f) / 2) * 2;
+                if (new_res != engine->target_resolution) {
+                    engine->target_resolution = new_res;
+                    release_grab(engine);
+                    cloth_sim_rebuild(&engine->cloth, engine->target_resolution, engine->cloth.preset, false);
+                }
+            }
 
-            mu_layout_row(ctx, 1, (int[]) { -1 }, 0);
-            mu_label(ctx, "Sphere Radius:");
-            mu_slider(ctx, &sphere->radius, 0.05f, 0.50f);
+            mu_label(ctx, "Stiffness:");
+            mu_slider(ctx, &engine->cloth.stiffness, 0.20f, 1.00f);
 
-            mu_label(ctx, "Sphere Y Height:");
-            mu_slider(ctx, &sphere->curr_position.y, -1.0f, 0.5f);
-            sphere->prev_position.y = sphere->curr_position.y;
+            mu_label(ctx, "Fold Resist:");
+            mu_slider(ctx, &engine->cloth.bend_stiffness, 0.00f, 1.00f);
+
+            float sub_f  = (float)engine->cloth.substeps;
+            float iter_f = (float)engine->cloth.solver_iters;
+            mu_label(ctx, "Substeps:");
+            if (mu_slider_ex(ctx, &sub_f, 1.0f, 8.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE) {
+                engine->cloth.substeps = (int)(sub_f + 0.5f);
+            }
+            mu_label(ctx, "Iterations:");
+            if (mu_slider_ex(ctx, &iter_f, 2.0f, 14.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE) {
+                engine->cloth.solver_iters = (int)(iter_f + 0.5f);
+            }
+
+            mu_label(ctx, "Gravity:");
+            mu_slider(ctx, &engine->cloth.gravity, -12.0f, 0.0f);
+
+            mu_label(ctx, "Air Drag:");
+            mu_slider(ctx, &engine->cloth.air_damping, 0.05f, 2.50f);
         }
 
-        // Actions panel
-        mu_layout_row(ctx, 1, (int[]) { -1 }, 28);
-        if (mu_button_ex(ctx, "Reset Cloth", 0, MU_OPT_ALIGNCENTER)) {
-            reset_cloth_position(engine);
+        // Visuals (Plain light gray, grid overlay, wireframe, stress heatmap)
+        if (mu_header_ex(ctx, "Display", MU_OPT_EXPANDED)) {
+            mu_layout_row(ctx, 3, (int[]){ 84, 84, -1 }, 24);
+            if (ui_choice_button(ctx, "Cloth", engine->render_mode == RENDER_MODE_CLOTH))     engine->render_mode = RENDER_MODE_CLOTH;
+            if (ui_choice_button(ctx, "Grid",  engine->render_mode == RENDER_MODE_HYBRID))    engine->render_mode = RENDER_MODE_HYBRID;
+            if (ui_choice_button(ctx, "Wire",  engine->render_mode == RENDER_MODE_WIREFRAME)) engine->render_mode = RENDER_MODE_WIREFRAME;
+
+            int heat_chk = engine->renderer->heatmap_enabled ? 1 : 0;
+            int pin_chk  = engine->renderer->show_pins ? 1 : 0;
+            mu_layout_row(ctx, 2, (int[]){ 134, -1 }, 22);
+            if (mu_checkbox(ctx, "Stress Heatmap", &heat_chk) & MU_RES_CHANGE) {
+                engine->renderer->heatmap_enabled = (heat_chk != 0);
+            }
+            if (mu_checkbox(ctx, "Pin Anchors", &pin_chk) & MU_RES_CHANGE) {
+                engine->renderer->show_pins = (pin_chk != 0);
+            }
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
+            if (mu_button(ctx, "Reset Camera")) {
+                apply_camera_preset_for_scene(engine, engine->cloth.preset, false);
+            }
+        }
+
+        // Obstacle Sphere Panel
+        if (mu_header_ex(ctx, "Sphere Obstacle", MU_OPT_EXPANDED)) {
+            int sp_en  = engine->cloth.sphere_enabled ? 1 : 0;
+            int sp_dyn = engine->cloth.sphere_dynamic ? 1 : 0;
+
+            mu_layout_row(ctx, 2, (int[]){ 130, -1 }, 20);
+            if (mu_checkbox(ctx, "Show Sphere", &sp_en) & MU_RES_CHANGE) {
+                engine->cloth.sphere_enabled = (sp_en != 0);
+            }
+            if (mu_checkbox(ctx, "Dynamic Ball", &sp_dyn) & MU_RES_CHANGE) {
+                engine->cloth.sphere_dynamic = (sp_dyn != 0);
+                engine->cloth.sphere.prev_position = engine->cloth.sphere.curr_position;
+            }
+
+            if (engine->cloth.sphere_enabled) {
+                mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 20);
+                mu_label(ctx, "Radius:");
+                mu_slider(ctx, &engine->cloth.sphere.radius, 0.08f, 0.48f);
+
+                if (!engine->cloth.sphere_dynamic) {
+                    mu_label(ctx, "Height (Y):");
+                    if (mu_slider(ctx, &engine->cloth.sphere.curr_position.y, 0.05f, 1.40f) & MU_RES_CHANGE) {
+                        engine->cloth.sphere.prev_position.y = engine->cloth.sphere.curr_position.y;
+                    }
+                }
+            }
         }
 
         mu_end_window(ctx);
     }
+
+    // Compact Controls Guide in Top-Right corner
+    if (engine->show_help_hud && engine->win_width >= 660) {
+        int hud_w = 248;
+        int hud_x = engine->win_width - hud_w - 16;
+        mu_Container* hud_cnt = mu_get_container(ctx, "Quick Controls");
+        if (hud_cnt) {
+            hud_cnt->rect.x = hud_x;
+            hud_cnt->rect.y = 16;
+        }
+        if (mu_begin_window_ex(
+                ctx, "Quick Controls",
+                mu_rect(hud_x, 16, hud_w, 156),
+                MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE)) {
+            mu_layout_row(ctx, 1, (int[]){ -1 }, 16);
+            mu_label(ctx, "LMB Drag: Grab Cloth / Sphere");
+            mu_label(ctx, "Ctrl + LMB / P: Pin or Unpin");
+            mu_label(ctx, "RMB / Wheel: Orbit & Zoom");
+            mu_label(ctx, "MMB / Shift+RMB: Pan Camera");
+            mu_label(ctx, "Space / S / R: Pause / Step / Reset");
+            mu_label(ctx, "1-3: Presets | V: View | M: Heatmap");
+            mu_end_window(ctx);
+        }
+    }
 }
 
-static int text_width_cb(mu_Font font, const char* str, int len) {
-    if (len < 0) len = (int)strlen(str);
-    return len * 6;
-}
-
-static int text_height_cb(mu_Font font) {
-    return 16;
-}
-
+// -----------------------------------------------------------------------------
+// Engine Lifecycle
+// -----------------------------------------------------------------------------
 bool engine_init(engine_t* engine, int width, int height, const char* title) {
-    // Initialize GLFW
+    memset(engine, 0, sizeof(*engine));
+
     if (!glfwInit()) {
         fprintf(stderr, "Failed to initialize GLFW\n");
         return false;
@@ -237,8 +516,8 @@ bool engine_init(engine_t* engine, int width, int height, const char* title) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_SAMPLES, 4);
 
-    // Create window
     engine->window = glfwCreateWindow(width, height, title, NULL, NULL);
     if (!engine->window) {
         fprintf(stderr, "Failed to create GLFW window\n");
@@ -247,179 +526,134 @@ bool engine_init(engine_t* engine, int width, int height, const char* title) {
     }
 
     glfwMakeContextCurrent(engine->window);
+    glfwSwapInterval(1);
 
-    // Initialize GLAD
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         fprintf(stderr, "Failed to initialize GLAD\n");
-        return false;
-    }
-
-    // Initialize callbacks
-    glfwSetWindowUserPointer(engine->window, engine);
-    glfwSetCursorPosCallback(engine->window, glfw_cursor_pos_callback);
-    glfwSetMouseButtonCallback(engine->window, glfw_mouse_button_callback);
-    glfwSetScrollCallback(engine->window, glfw_scroll_callback);
-
-    // Allocate internal modules
-    engine->camera = malloc(sizeof(camera_t));
-    engine->renderer = malloc(sizeof(renderer_t));
-    engine->mu_ctx = malloc(sizeof(mu_Context));
-    engine->ui_renderer = malloc(sizeof(ui_renderer_t));
-
-    if (!engine->camera
-        || !engine->renderer
-        || !engine->mu_ctx
-        || !engine->ui_renderer) {
         engine_cleanup(engine);
         return false;
     }
 
-    // Initialize renderer
-    glEnable(GL_DEPTH_TEST);
-    renderer_init(engine->renderer);
+    glfwGetWindowSize(engine->window, &engine->win_width, &engine->win_height);
+    glfwGetFramebufferSize(engine->window, &engine->fb_width, &engine->fb_height);
 
-    // Initialize UI library
+    glfwSetWindowUserPointer(engine->window, engine);
+    glfwSetWindowSizeCallback(engine->window, glfw_window_size_callback);
+    glfwSetFramebufferSizeCallback(engine->window, glfw_framebuffer_size_callback);
+    glfwSetCursorPosCallback(engine->window, glfw_cursor_pos_callback);
+    glfwSetMouseButtonCallback(engine->window, glfw_mouse_button_callback);
+    glfwSetScrollCallback(engine->window, glfw_scroll_callback);
+    glfwSetKeyCallback(engine->window, glfw_key_callback);
+
+    engine->camera      = (camera_t*)malloc(sizeof(camera_t));
+    engine->renderer    = (renderer_t*)malloc(sizeof(renderer_t));
+    engine->mu_ctx      = (mu_Context*)malloc(sizeof(mu_Context));
+    engine->ui_renderer = (ui_renderer_t*)malloc(sizeof(ui_renderer_t));
+
+    if (!engine->camera || !engine->renderer || !engine->mu_ctx || !engine->ui_renderer) {
+        engine_cleanup(engine);
+        return false;
+    }
+
+    if (!renderer_init(engine->renderer)) {
+        engine_cleanup(engine);
+        return false;
+    }
+
     mu_init(engine->mu_ctx);
+    ui_apply_studio_theme(engine->mu_ctx);
+    ui_renderer_init(engine->ui_renderer, engine->win_width, engine->win_height, engine->fb_width, engine->fb_height);
 
-    // Initialize UI renderer
-    ui_renderer_init(engine->ui_renderer, width, height);
-    engine->mu_ctx->text_width  = text_width_cb;
-    engine->mu_ctx->text_height = text_height_cb;
-    engine->render_mode = RENDER_MODE_CLOTH;
+    float aspect = (engine->fb_height > 0) ? ((float)engine->fb_width / (float)engine->fb_height) : 1.77f;
+    camera_init(engine->camera, (vector3_t){ 0.0f, 0.36f, 0.0f }, 0.92f, 0.44f, 2.35f, aspect);
 
-    // Initialize camera
-    camera_init(engine->camera, 
-        (vector3_t){ 1.5f,  1.2f, 2.0f }, 
-        (vector3_t){ 0.0f, -0.3f, 0.0f }, 
-        (vector3_t){ 0.0f,  1.0f, 0.0f }, 
-        (float)width / (float)height
-    );
+    engine->target_resolution = 32;
+    if (!cloth_sim_init(&engine->cloth, engine->target_resolution, SCENE_SPHERE_DRAPE)) {
+        engine_cleanup(engine);
+        return false;
+    }
 
-    // Allocate memory for particle and constraints
-    engine->particles   = (particle_t*)malloc(sizeof(particle_t) * NUM_PARTICLES);
-    engine->constraints = (constraint_t*)malloc(sizeof(constraint_t) * NUM_CONSTRAINTS);
+    engine->render_mode      = RENDER_MODE_CLOTH;
+    engine->active_tool      = TOOL_GRAB;
+    engine->hovered_id       = -1;
+    engine->grabbed_id       = -1;
+    engine->show_ui          = true;
+    engine->show_help_hud    = true;
+    engine->fps_display      = 60.0f;
+    engine->frame_ms_display = 16.67f;
+    engine->is_running       = true;
 
-    // Create particles and constraints
-    spawn_objects(engine);
-
-    engine->is_running = true;
     return true;
 }
 
 void engine_run(engine_t* engine) {
-    const float dt = 1.0f / 60.0f;
-    const int substeps = 8;
+    const float fixed_dt = 1.0f / 60.0f;
     double previous_time = glfwGetTime();
-    double accumulator = 0.0;
+    double accumulator   = 0.0;
+
+    double fps_timer     = 0.0;
+    int    fps_frames    = 0;
 
     while (!glfwWindowShouldClose(engine->window) && engine->is_running) {
         double current_time = glfwGetTime();
-        double frame_time = current_time - previous_time;
-        previous_time = current_time;
+        double frame_time   = current_time - previous_time;
+        previous_time       = current_time;
 
-        if (frame_time > 0.25) frame_time = 0.25;
-        accumulator += frame_time;
+        if (frame_time > 0.1) frame_time = 0.1;
 
+        fps_timer += frame_time;
+        fps_frames++;
+        if (fps_timer >= 0.35) {
+            engine->fps_display      = (float)fps_frames / (float)fps_timer;
+            engine->frame_ms_display = 1000.0f / (engine->fps_display > 0.1f ? engine->fps_display : 60.0f);
+            fps_timer  = 0.0;
+            fps_frames = 0;
+        }
+
+        camera_update(engine->camera, (float)frame_time);
+        update_hover_and_grab_target(engine);
+
+        // UI pass
         mu_begin(engine->mu_ctx);
-        build_debug_ui(engine);
+        build_studio_ui(engine);
         mu_end(engine->mu_ctx);
 
         // Physics update
-        while (accumulator >= dt) {
-            // Apply gravity to all dynamic particles
-            for (int i = 0; i < NUM_PARTICLES; ++i) {
-                if (!engine->particles[i].is_fixed) {
-                    particle_update(&engine->particles[i], dt);
-                }
+        if (!engine->is_paused) {
+            accumulator += frame_time;
+            while (accumulator >= fixed_dt) {
+                step_grabbed_object_smoothly(engine);
+                cloth_sim_step(&engine->cloth, fixed_dt);
+                accumulator -= fixed_dt;
             }
-
-            // Interleave constraints and sphere collisions
-            particle_t* sphere = &engine->particles[GRID_WIDTH * GRID_HEIGHT];
-
-            for (int iter = 0; iter < substeps; ++iter) {
-                // Resolve cloth structural constraints
-                for (int i = 0; i < NUM_CONSTRAINTS; ++i) {
-                    cloth_constraint_resolve(&engine->constraints[i]);
-                }
-
-                // Collide cloth particles against the static sphere
-                for (int i = 0; i < GRID_WIDTH * GRID_HEIGHT; ++i) {
-                    particle_t* p = &engine->particles[i];
-
-                    vector3_t delta = vector3_sub(p->curr_position, sphere->curr_position);
-                    float dist_sq = vector3_dot(delta, delta);
-                    float min_dist = p->radius + sphere->radius;
-
-                    if (dist_sq < min_dist * min_dist && dist_sq > 0.000001f) {
-                        float dist = sqrtf(dist_sq);
-                        float overlap = min_dist - dist;
-                        vector3_t normal = vector3_mul(delta, 1.0f / dist);
-
-                        // Push particles
-                        p->curr_position = vector3_add(p->curr_position, vector3_mul(normal, overlap));
-
-                        // Add a friction
-                        vector3_t vel = vector3_sub(p->curr_position, p->prev_position);
-                        p->prev_position = vector3_add(p->prev_position, vector3_mul(vel, 0.1f));
-                    }
-                }
+        } else {
+            step_grabbed_object_smoothly(engine);
+            if (engine->step_once) {
+                cloth_sim_step(&engine->cloth, fixed_dt);
+                engine->step_once = false;
+            } else if (engine->grabbed_id >= 0) {
+                cloth_sim_compute_normals_and_strain(&engine->cloth);
             }
-
-            accumulator -= dt;
+            accumulator = 0.0;
         }
 
-        // Render
-        camera_update_matrix(engine->camera);
+        // Render when window is not minimized
+        if (engine->fb_width > 0 && engine->fb_height > 0) {
+            renderer_render_scene(
+                engine->renderer,
+                &engine->cloth,
+                engine->camera,
+                engine->render_mode,
+                engine->hovered_id,
+                engine->grabbed_id,
+                engine->fb_width,
+                engine->fb_height
+            );
 
-        glClearColor(0.1f, 0.1f, 0.12f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        if (engine->render_mode == RENDER_MODE_CLOTH) {
-            // Draw cloth quads
-            for (int z = 0; z < GRID_HEIGHT - 1; ++z) {
-                for (int x = 0; x < GRID_WIDTH - 1; ++x) {
-                    vector3_t p0 = engine->particles[z * GRID_WIDTH + x].curr_position;
-                    vector3_t p1 = engine->particles[z * GRID_WIDTH + x + 1].curr_position;
-                    vector3_t p2 = engine->particles[(z + 1) * GRID_WIDTH + x + 1].curr_position;
-                    vector3_t p3 = engine->particles[(z + 1) * GRID_WIDTH + x].curr_position;
-
-                    vector3_t n0 = compute_particle_normal(engine, x, z);
-                    vector3_t n1 = compute_particle_normal(engine, x + 1, z);
-                    vector3_t n2 = compute_particle_normal(engine, x + 1, z + 1);
-                    vector3_t n3 = compute_particle_normal(engine, x, z + 1);
-
-                    renderer_draw_quad(engine->renderer, p0, p1, p2, p3, n0, n1, n2, n3,
-                        230, 230, 235, engine->camera->view_proj_matrix);
-                }
+            if (engine->show_ui) {
+                ui_renderer_draw(engine->ui_renderer, engine->mu_ctx);
             }
         }
-        else {
-            for (int i = 0; i < NUM_CONSTRAINTS; ++i) {
-                if (engine->constraints[i].is_active) {
-                    // Draw cloth constraints
-                    renderer_draw_line(engine->renderer, engine->constraints[i].a->curr_position,
-                        engine->constraints[i].b->curr_position, engine->camera->view_proj_matrix);
-                }
-            }
-            for (int i = 0; i < GRID_WIDTH * GRID_HEIGHT; ++i) {
-                // Draw cloth particles
-                renderer_draw_sphere(engine->renderer, engine->particles[i].curr_position, engine->particles[i].radius,
-                    engine->particles[i].color_r, engine->particles[i].color_g, engine->particles[i].color_b,
-                    engine->camera->view_proj_matrix);
-            }
-        }
-
-        particle_t* sphere = &engine->particles[GRID_WIDTH * GRID_HEIGHT];
-        
-        // Draw sphere obstacle
-        renderer_draw_sphere(
-            engine->renderer, sphere->curr_position, sphere->radius,
-            sphere->color_r, sphere->color_g, sphere->color_b, 
-            engine->camera->view_proj_matrix
-        );
-
-        // Handle UI rendering
-        ui_renderer_draw(engine->ui_renderer, engine->mu_ctx);
 
         glfwSwapBuffers(engine->window);
         glfwPollEvents();
@@ -427,10 +661,31 @@ void engine_run(engine_t* engine) {
 }
 
 void engine_cleanup(engine_t* engine) {
-    renderer_cleanup(engine->renderer);
-    ui_renderer_cleanup(engine->ui_renderer);
+    if (!engine) return;
+
+    cloth_sim_cleanup(&engine->cloth);
+
+    if (engine->renderer) {
+        renderer_cleanup(engine->renderer);
+        free(engine->renderer);
+        engine->renderer = NULL;
+    }
+
+    if (engine->ui_renderer) {
+        ui_renderer_cleanup(engine->ui_renderer);
+        free(engine->ui_renderer);
+        engine->ui_renderer = NULL;
+    }
+
+    free(engine->camera);
+    engine->camera = NULL;
+
+    free(engine->mu_ctx);
+    engine->mu_ctx = NULL;
+
     if (engine->window) {
         glfwDestroyWindow(engine->window);
+        engine->window = NULL;
     }
     glfwTerminate();
 }

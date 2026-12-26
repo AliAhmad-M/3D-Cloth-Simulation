@@ -1,9 +1,11 @@
 #include "engine.h"
 
 int main(int argc, char** argv) {
-    engine_t engine;
+    (void)argc;
+    (void)argv;
 
-    if (!engine_init(&engine, 1920, 1040, "Cloth Engine")) {
+    engine_t engine;
+    if (!engine_init(&engine, 1600, 920, "Cloth Simulation 3D")) {
         return -1;
     }
 
@@ -11,4 +13,4 @@ int main(int argc, char** argv) {
     engine_cleanup(&engine);
 
     return 0;
-}
+}

@@ -5,38 +5,58 @@
 #include <stdbool.h>
 
 #include "microui.h"
-#include "particle.h"
-#include "constraint.h"
+#include "cloth.h"
 #include "renderer.h"
 #include "camera.h"
 #include "ui.h"
 
-#define GRID_WIDTH  16
-#define GRID_HEIGHT 16
-#define NUM_PARTICLES ((GRID_WIDTH * GRID_HEIGHT) + 1)
-#define NUM_CONSTRAINTS (2 * GRID_WIDTH * GRID_HEIGHT - GRID_WIDTH - GRID_HEIGHT + 2 * (GRID_WIDTH - 1) * (GRID_HEIGHT - 1))
-
 typedef enum {
-    RENDER_MODE_CLOTH,
-    RENDER_MODE_GRID
-} render_mode_t;
+    TOOL_GRAB = 0,
+    TOOL_PIN  = 1
+} interact_tool_t;
 
 typedef struct {
     GLFWwindow* window;
+    int win_width;
+    int win_height;
+    int fb_width;
+    int fb_height;
 
-    renderer_t* renderer;
-    camera_t* camera;
-
-    particle_t* particles;
-    constraint_t* constraints;
-
-    mu_Context* mu_ctx;
+    renderer_t*    renderer;
+    camera_t*      camera;
+    cloth_sim_t    cloth;
+    mu_Context*    mu_ctx;
     ui_renderer_t* ui_renderer;
 
-    render_mode_t render_mode;
+    // Simulation & UI controls
+    render_mode_t   render_mode;
+    interact_tool_t active_tool;
+    int             target_resolution;
+
     bool is_running;
+    bool is_paused;
+    bool step_once;
+    bool show_ui;
+    bool show_help_hud;
+
+    // 3D viewport mouse interaction state
+    double    mouse_x;
+    double    mouse_y;
+    double    prev_mouse_x;
+    double    prev_mouse_y;
+    bool      is_orbiting;
+    bool      is_panning;
+    int       hovered_id;   // >= 0: cloth particle, -2: sphere, -1: none
+    int       grabbed_id;   // >= 0: cloth particle, -2: sphere, -1: none
+    vector3_t grab_plane_pt;
+    vector3_t grab_offset;
+    vector3_t grab_target_pos;
+
+    // Telemetry
+    float fps_display;
+    float frame_ms_display;
 } engine_t;
 
 bool engine_init(engine_t* engine, int width, int height, const char* title);
 void engine_run(engine_t* engine);
-void engine_cleanup(engine_t* engine);
+void engine_cleanup(engine_t* engine);

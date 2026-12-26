@@ -19,7 +19,12 @@
 ** FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 ** IN THE SOFTWARE.
 */
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifdef _MSC_VER
+#pragma warning(disable: 4244 4267)
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>

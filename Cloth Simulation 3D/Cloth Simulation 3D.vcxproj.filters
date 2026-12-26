@@ -27,6 +27,9 @@
     <ClCompile Include="src\constraint.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\cloth.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\renderer.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -51,6 +54,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\constraint.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\cloth.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\renderer.h">
